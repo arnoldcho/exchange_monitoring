@@ -3,6 +3,7 @@
 // - LBANK 거래소 API 기반 (다중 API URL 지원)
 // - 최근 5분간 2% 이상 변동 시 알림
 // - 정해진 주기(5분)를 정확히 준수
+// - 공개 V2 티커에 없는 종목은 V3 시세 API로 폴백 (V3 키 IP가 등록된 OOJU 봇 서버에서 실행)
 
 require("dotenv").config();
 const axios = require("axios");
@@ -21,17 +22,12 @@ const LBANK_API_DOMAINS = [
 ];
 const API_PATH = "/v2/ticker/24hr.do";
 
-// 인증(서명) 폴백용 도메인.
-// 공개 티커에서 사라진 종목(위험경보/경고 종목 등)은 API Key 서명 호출로만 조회됨.
-// lbank.js 의 baseRestUrl 과 동일한 마켓메이커 검증 도메인을 우선 사용.
-const LBANK_AUTH_DOMAINS = [
-  "https://mmapi.lbankverify.com",
-  "https://www.lbkex.net",
-];
-
-// API 인증 키 (.env: LBANK_API_KEY / LBANK_SECRET_KEY) - lbank.js 와 동일
-const LBANK_API_KEY = process.env.LBANK_API_KEY;
-const LBANK_SECRET_KEY = process.env.LBANK_SECRET_KEY;
+// V3 폴백: 공개 V2 티커에서 빠진 종목(위험경보/경고 종목 등)은 V3 시세 API로 조회.
+// V3는 시세 조회도 서명이 필요하고, 키에 등록된 IP에서만 통과한다.
+// -> OOJU(lp_lbank) 봇 서버에서 실행하고, 그 서버 IP가 등록된 V3 키를 사용한다.
+const LBANK_V3_HOST = "openapi.lbank.com";
+const LBANK_V3_API_KEY = process.env.LBANK_V3_API_KEY;
+const LBANK_V3_SECRET_KEY = process.env.LBANK_V3_SECRET_KEY;
 
 // 텔레그램 API 설정 (.env: SMARTPIG_SIGNAL_BOT_TOKEN / SMARTPIG_SIGNAL_CHAT_ID)
 const TELEGRAM_TOKEN = process.env.SMARTPIG_SIGNAL_BOT_TOKEN; // Smartpig_Signal_bot
@@ -74,104 +70,84 @@ function numberWithCommas(x) {
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ----------------------------------------------------------------
-// LBANK 서명(인증) 유틸리티 - lbank.js 의 getSign 로직과 동일
+// LBANK V3 유틸리티 (서명 시세 조회)
 // ----------------------------------------------------------------
 
-// 30~40자 랜덤 문자열(echostr) 생성
-function makeEchoStr() {
-  const chars =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  let str = "";
-  for (let i = 0; i < 35; i++) {
-    str += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return str;
-}
-
-// 서명된 쿼리스트링/헤더 생성
-// (파라미터 알파벳 정렬 → URLSearchParams → MD5 대문자 → HMAC-SHA256)
-function buildSignedRequest(params) {
-  const timestamp = Date.now().toString();
-  const echostr = makeEchoStr();
-
-  const signData = {
-    api_key: LBANK_API_KEY,
-    echostr,
-    signature_method: "HmacSHA256",
-    ...params,
-    timestamp,
-  };
-
-  // 키를 알파벳 순으로 정렬
-  const sortedData = Object.keys(signData)
-    .sort()
-    .reduce((acc, key) => {
-      acc[key] = signData[key];
-      return acc;
-    }, {});
-
-  const parameters = new URLSearchParams(sortedData).toString();
-
-  const preparedStr = crypto
-    .createHash("md5")
-    .update(parameters)
-    .digest("hex")
-    .toUpperCase();
-
-  const sign = crypto
-    .createHmac("sha256", LBANK_SECRET_KEY)
-    .update(preparedStr)
+// V3 서명: HMAC-SHA256(secret, "METHOD\nPATH\nQUERY\nSHA256(body)\nTIMESTAMP_NS\nNONCE")
+function v3Post(path, params) {
+  const body = JSON.stringify(params);
+  const timestamp = (BigInt(Date.now()) * BigInt(1000000)).toString();
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const bodyHash = crypto.createHash("sha256").update(body).digest("hex");
+  const payload = ["POST", path, "", bodyHash, timestamp, nonce].join("\n");
+  const signature = crypto
+    .createHmac("sha256", LBANK_V3_SECRET_KEY)
+    .update(payload)
     .digest("hex");
 
-  return {
-    query: { api_key: LBANK_API_KEY, sign, ...params },
-    headers: {
-      contentType: "application/x-www-form-urlencoded",
-      echostr,
-      timestamp,
-      signature_method: "HmacSHA256",
-    },
-  };
+  return axios
+    .post(`https://${LBANK_V3_HOST}${path}`, body, {
+      timeout: 5000,
+      headers: {
+        "Content-Type": "application/json",
+        "ex-api-key": LBANK_V3_API_KEY,
+        "ex-timestamp": timestamp,
+        "ex-nonce": nonce,
+        "ex-signature": signature,
+        "ex-client-type": "API",
+      },
+    })
+    .then((response) => {
+      const res = response.data || {};
+      if (Number(res.code) !== 200) {
+        throw new Error(`code ${res.code} ${res.message || ""}`.trim());
+      }
+      return res.data;
+    });
 }
 
-// 인증(서명) 티커 조회 - 공개 조회 실패 종목(경고 종목 등) 폴백용
-async function fetchTickerAuthenticated(symbol) {
-  if (!LBANK_API_KEY || !LBANK_SECRET_KEY) {
-    console.warn(
-      `[Auth] LBANK_API_KEY / LBANK_SECRET_KEY 미설정 - ${symbol} 서명 조회 불가 (.env 확인)`
-    );
+let v3KeyWarned = false;
+
+// V3 1시간봉 24개로 최신가 + 최근 24시간 거래대금(USDT)을 구해
+// 공개 V2 티커와 같은 형태({ ticker: { latest, turnover } })로 돌려준다.
+async function fetchTickerV3(symbol) {
+  if (!LBANK_V3_API_KEY || !LBANK_V3_SECRET_KEY) {
+    if (!v3KeyWarned) {
+      v3KeyWarned = true;
+      console.warn(
+        "[V3] LBANK_V3_API_KEY / LBANK_V3_SECRET_KEY 미설정 - 공개 티커에 없는 종목은 조회 불가 (.env 확인)"
+      );
+    }
     return null;
   }
 
-  for (const domain of LBANK_AUTH_DOMAINS) {
-    try {
-      const { query, headers } = buildSignedRequest({ symbol });
-      const response = await axios.post(`${domain}${API_PATH}`, null, {
-        params: query,
-        headers,
-        timeout: 5000,
-      });
-
-      const body = response.data;
-      if (body && body.error_code && Number(body.error_code) !== 0) {
-        throw new Error(`error_code ${body.error_code}`);
-      }
-
-      const data = body && body.data && body.data[0];
-      if (data) {
-        return { data, source: `${domain} (signed)` };
-      }
-    } catch (error) {
-      console.warn(
-        `[Warning] Signed fetch failed ${symbol} @ ${domain}: ${error.message}`
-      );
+  try {
+    const data = await v3Post("/api/v3/market/kline", {
+      category: "spot",
+      symbol,
+      interval: "1h",
+      limit: 24,
+    });
+    const candles = ((data && data.list) || [])
+      .slice()
+      .sort((a, b) => Number(a.timestamp) - Number(b.timestamp));
+    if (candles.length === 0) {
+      throw new Error("no candles");
     }
-  }
 
-  return null;
+    const last = candles[candles.length - 1];
+    const turnover = candles.reduce((sum, c) => sum + Number(c.amount || 0), 0);
+    return {
+      data: { symbol, ticker: { latest: last.close, turnover: String(turnover) } },
+      source: `${LBANK_V3_HOST} (v3 kline)`,
+    };
+  } catch (error) {
+    console.warn(`[Warning] V3 fetch failed ${symbol}: ${error.message}`);
+    return null;
+  }
 }
 
-// 티커 조회: 공개 도메인 우선 → 실패 시 서명 호출 폴백
+// 티커 조회: 공개 도메인 우선 → 실패 시 V3 시세 조회 폴백
 async function fetchTicker(symbol) {
   // 1) 공개(인증 불필요) 도메인 순차 시도
   for (const domain of LBANK_API_DOMAINS) {
@@ -192,23 +168,21 @@ async function fetchTicker(symbol) {
     }
   }
 
-  // 2) 공개 조회 전부 실패 → 서명(인증) 호출 폴백
-  console.warn(
-    `[Info] ${symbol} 공개 조회 실패 - 서명(인증) 호출로 폴백 시도`
-  );
-  return await fetchTickerAuthenticated(symbol);
+  // 2) 공개 조회 전부 실패 → V3 시세 API 폴백
+  console.warn(`[Info] ${symbol} 공개 조회 실패 - V3 시세 조회로 폴백 시도`);
+  return await fetchTickerV3(symbol);
 }
 
 // ----------------------------------------------------------------
 // 메인 로직 (Main Logic)
 // ----------------------------------------------------------------
 
-// 개별 코인 시세 확인 함수 (공개 조회 → 서명 조회 폴백)
+// 개별 코인 시세 확인 함수 (공개 조회 → V3 조회 폴백)
 async function checkCoinPrice(symbol) {
-  // 공개 도메인 시도 후 실패하면 서명(인증) 호출로 폴백
+  // 공개 도메인 시도 후 실패하면 V3 시세 조회로 폴백
   const result = await fetchTicker(symbol);
 
-  // 모든 방법(공개 + 서명) 실패 시
+  // 모든 방법(공개 + V3) 실패 시
   if (!result) {
     console.error(
       `[Error] All fetch methods failed for ${symbol}. Skipping this cycle.`
