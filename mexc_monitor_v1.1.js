@@ -26,19 +26,7 @@ const bot = new TelegramBot(TELEGRAM_TOKEN, { polling: false });
 
 // 감시 대상 코인 목록 (.env: MEXC_TARGET_COINS, 콤마 구분 / 예: BTCUSDT,ETHUSDT)
 // env 미설정 시 아래 기본 목록 사용
-const DEFAULT_TARGET_COINS = [
-  "BTCUSDT",
-  "ETHUSDT",
-  "XRPUSDT",
-  //"BGSCUSDT",
-  //
-  "CTPUSDT",
-  "PLBUSDT",
-  //"DSTUSDT",
-  "PEPUUSDT",
-  "YUUSDT",
-  "BITBOARDUSDT",
-];
+const DEFAULT_TARGET_COINS = ["BTCUSDT", "ETHUSDT", "XRPUSDT", "AVVUSDT"];
 const envCoins = (process.env.MEXC_TARGET_COINS || "")
   .split(",")
   .map((s) => s.trim())
