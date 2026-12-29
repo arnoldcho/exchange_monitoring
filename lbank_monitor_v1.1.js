@@ -36,15 +36,7 @@ const bot = new TelegramBot(TELEGRAM_TOKEN, { polling: false });
 
 // 감시 대상 코인 목록 (.env: LBANK_TARGET_COINS, 콤마 구분 / 예: ctp_usdt,ucx_usdt)
 // env 미설정 시 아래 기본 목록 사용
-const DEFAULT_TARGET_COINS = [
-  "ctp_usdt",
-  "ucx_usdt",
-  "cstars_usdt",
-  "pepu_usdt",
-  "mind_usdt",
-  "flock_usdt",
-  "ooju_usdt",
-];
+const DEFAULT_TARGET_COINS = ["ctp_usdt", "ooju_usdt"];
 const envCoins = (process.env.LBANK_TARGET_COINS || "")
   .split(",")
   .map((s) => s.trim())
