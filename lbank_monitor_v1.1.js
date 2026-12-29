@@ -6,6 +6,8 @@
 // - 공개 V2 티커에 없는 종목은 V3 시세 API로 폴백 (V3 키 IP가 등록된 OOJU 봇 서버에서 실행)
 
 require("dotenv").config();
+// Opt in to node-telegram-bot-api promise cancellation (silences the 0.50 deprecation warning)
+process.env.NTBA_FIX_319 = "1";
 const axios = require("axios");
 const crypto = require("crypto");
 const TelegramBot = require("node-telegram-bot-api");

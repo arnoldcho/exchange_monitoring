@@ -5,6 +5,8 @@
 // - 정해진 주기(5분)를 정확히 준수
 
 require("dotenv").config();
+// Opt in to node-telegram-bot-api promise cancellation (silences the 0.50 deprecation warning)
+process.env.NTBA_FIX_319 = "1";
 const axios = require("axios");
 const TelegramBot = require("node-telegram-bot-api");
 
